@@ -12,12 +12,10 @@ from aiohttp_socks import ProxyConnector
 import asyncio
 import uuid
 
-# ПРАВИЛЬНЫЙ ИМПОРТ для библиотеки tinkoff-investments
-# Обратите внимание: from tinkoff.invest import ... (с точкой!)
 from t_tech.invest import Client, CandleInterval, OrderDirection, OrderType
 from t_tech.invest import Client
 from t_tech.invest.constants import INVEST_GRPC_API_SANDBOX  # песочница    from t_tech.invest.constants import INVEST_GRPC_API  # боевой
-
+from t_tech.invest.constants import INVEST_GRPC_API
 
 
 
@@ -25,7 +23,11 @@ from t_tech.invest.constants import INVEST_GRPC_API_SANDBOX  # песочниц�
 # БЛОК 2: ЗАГРУЗКА ПЕРЕМЕННЫХ ОКРУЖЕНИЯ ИЗ ФАЙЛА .env
 # ============================================================
 
-load_dotenv()
+# Загружаем переменные окружения (только для локальной разработки)
+if os.path.exists('.env'):
+    load_dotenv()
+else:
+    print("ℹ️ Файл .env не найден, используются системные переменные окружения")
 TOKEN = os.getenv('INVEST_TOKEN')
 
 # ========== TELEGRAM УВЕДОМЛЕНИЯ ==========
@@ -49,55 +51,52 @@ TAKE_PROFIT_PCT = 0.03     # 3% тейк-профит
 # БЛОК 4: ФУНКЦИИ ДЛЯ ТЕХНИЧЕСКОГО АНАЛИЗА
 # ============================================================
 
-def get_historical_candles(client, figi, days=15):
+def get_historical_candles(client, figi, days=5):
     """
-    Получает исторические свечи, автоматически подбирая интервал
+    Получает исторические свечи.
+    Для 5-минутных свечей безопасный максимум — 5-7 дней.
     """
-    # Ограничиваем количество дней для 5-минутных свечей (максимум 30)
-    if days <= 30:
-        interval = CandleInterval.CANDLE_INTERVAL_5_MIN
-        request_days = days
-    else:
-        interval = CandleInterval.CANDLE_INTERVAL_DAY
-        request_days = days
     
+    # Пробуем получить 5-минутные свечи (только за 5 дней)
     try:
         response = client.market_data.get_candles(
             figi=figi,
-            from_=dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=request_days),
+            from_=dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days),
             to=dt.datetime.now(dt.timezone.utc),
-            interval=interval
+            interval=CandleInterval.CANDLE_INTERVAL_5_MIN
         )
         
-        closes = [float(candle.close.units) + float(candle.close.nano) / 1e9 
-                  for candle in response.candles]
-        
-        if len(closes) == 0:
-            print("⚠️ Нет данных за указанный период")
-            return []
-        
-        print(f"📊 Получено {len(closes)} свечей (интервал: {'5 мин' if interval == CandleInterval.CANDLE_INTERVAL_5_MIN else 'день'})")
-        return closes
-        
+        if len(response.candles) > 0:
+            closes = [float(candle.close.units) + float(candle.close.nano) / 1e9 
+                      for candle in response.candles]
+            print(f"📊 Получено {len(closes)} свечей (5 мин, {days} дней)")
+            return closes
+        else:
+            print(f"⚠️ Нет данных за {days} дней")
+            
     except Exception as e:
-        print(f"⚠️ Ошибка получения свечей: {e}")
-        # Если не получилось с 5-минутными, пробуем дневные
-        if interval == CandleInterval.CANDLE_INTERVAL_5_MIN:
-            print("🔄 Пробуем получить дневные свечи...")
-            try:
-                response = client.market_data.get_candles(
-                    figi=figi,
-                    from_=dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days),
-                    to=dt.datetime.now(dt.timezone.utc),
-                    interval=CandleInterval.CANDLE_INTERVAL_DAY
-                )
-                closes = [float(candle.close.units) + float(candle.close.nano) / 1e9 
-                          for candle in response.candles]
-                print(f"📊 Получено {len(closes)} дневных свечей")
-                return closes
-            except Exception as e2:
-                print(f"❌ Не удалось получить и дневные свечи: {e2}")
-                return []
+        print(f"⚠️ 5-минутные свечи не получены: {e}")
+    
+    # Если не получилось — пробуем дневные свечи
+    try:
+        response = client.market_data.get_candles(
+            figi=figi,
+            from_=dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=30),
+            to=dt.datetime.now(dt.timezone.utc),
+            interval=CandleInterval.CANDLE_INTERVAL_DAY
+        )
+        
+        if len(response.candles) > 0:
+            closes = [float(candle.close.units) + float(candle.close.nano) / 1e9 
+                      for candle in response.candles]
+            print(f"📊 Получено {len(closes)} дневных свечей")
+            return closes
+        else:
+            print("❌ Нет дневных данных")
+            return []
+            
+    except Exception as e:
+        print(f"❌ Ошибка получения дневных свечей: {e}")
         return []
 
 
@@ -164,6 +163,68 @@ def get_position(client, account_id):
     
     return {"lots": 0, "avg_price": 0}
 
+def get_portfolio_info(client, account_id):
+    """Получает информацию о портфеле и возвращает форматированную строку"""
+    try:
+        portfolio = client.operations.get_portfolio(account_id=account_id)
+        
+        total_amount = 0
+        positions_list = []
+        
+        for position in portfolio.positions:
+            if position.figi == FIGI:
+                # Наша позиция
+                current_price = position.current_price
+                if current_price:
+                    price = float(current_price.units) + float(current_price.nano) / 1e9
+                else:
+                    price = 0
+                
+                quantity = position.quantity.units
+                avg_price = float(position.average_position_price.units) + float(position.average_position_price.nano) / 1e9
+                current_value = price * quantity
+                
+                if quantity > 0:
+                    profit_pct = ((price - avg_price) / avg_price * 100) if avg_price > 0 else 0
+                    positions_list.append(
+                        f"📈 {FIGI[:8]}...\n"
+                        f"   Количество: {quantity} лот(ов)\n"
+                        f"   Средняя цена: {avg_price:.2f} ₽\n"
+                        f"   Текущая цена: {price:.2f} ₽\n"
+                        f"   Прибыль: {profit_pct:+.2f}%"
+                    )
+                
+                total_amount += current_value
+            else:
+                # Другие позиции в портфеле
+                if position.current_price:
+                    price = float(position.current_price.units) + float(position.current_price.nano) / 1e9
+                    quantity = position.quantity.units
+                    total_amount += price * quantity
+        
+        # Формируем сообщение
+        message = f"<b>💰 СОСТОЯНИЕ ПОРТФЕЛЯ</b>\n"
+        message += f"<b>─────────────────</b>\n"
+        message += f"📊 Общая стоимость: {total_amount:.2f} ₽\n\n"
+        
+        if positions_list:
+            message += f"<b>📦 Наши позиции ({FIGI}):</b>\n"
+            message += "\n".join(positions_list)
+        else:
+            message += f"📭 Позиций по {FIGI} нет\n"
+        
+        # Добавляем информацию о боте
+        message += f"\n<b>🤖 Параметры бота:</b>\n"
+        message += f"• FIGI: {FIGI}\n"
+        message += f"• RSI период: {RSI_PERIOD}\n"
+        message += f"• Уровни: {RSI_OVERSOLD} / {RSI_OVERBOUGHT}\n"
+        message += f"• Стоп-лосс: {STOP_LOSS_PCT*100}%\n"
+        message += f"• Тейк-профит: {TAKE_PROFIT_PCT*100}%\n"
+        
+        return message
+        
+    except Exception as e:
+        return f"❌ Ошибка получения портфеля: {e}"
 
 def place_order(client, account_id, order_type, lots):
     """
@@ -202,65 +263,46 @@ def place_order(client, account_id, order_type, lots):
 # ============================================================
 
 def main():
-    print("🚀 Запуск торгового бота (ПЕСОЧНИЦА)")
+    print("🚀 Запуск торгового бота")
     print("=" * 50)
     if not TOKEN:
         print("❌ Ошибка: токен не найден.")
         return
 
     # Подключаемся к API песочницы
-    with Client(TOKEN, target=INVEST_GRPC_API_SANDBOX) as client:
-        # 1. Пробуем получить список счетов в песочнице
-        try:
-            # ВНИМАНИЕ: В песочнице для получения счетов используется sandbox.get_sandbox_accounts()
-            # а НЕ users.get_accounts()
-            sandbox_accounts = client.sandbox.get_sandbox_accounts()
-            accounts_list = sandbox_accounts.accounts
-        except Exception as e:
-            print(f"⚠️ Не удалось получить счета: {e}")
-            accounts_list = []
+    with Client(TOKEN, target=INVEST_GRPC_API) as client:              # with Client(TOKEN, target=INVEST_GRPC_API_SANDBOX) as client:
+        # Для реального счёта получаем список брокерских счетов
+        accounts = client.users.get_accounts()
+        if not accounts.accounts:
+            print("❌ Нет доступных счетов")
+            return
 
-        # 2. Если счета нет (список пуст), создаем новый
-        if not accounts_list:
-            print("ℹ️ В песочнице нет счетов. Создаю новый...")
-            try:
-                # Вызываем метод открытия счета в песочнице
-                new_account_response = client.sandbox.open_sandbox_account()
-                account_id = new_account_response.account_id
-                print(f"✅ Создан новый счет песочницы: {account_id}")
-                
-                # (Опционально) Пополним счет песочницы, например, на 1 000 000 рублей
-                # from t_tech.invest import MoneyValue
-                # client.sandbox.sandbox_pay_in(account_id=account_id, amount=MoneyValue(currency="rub", units=1000000, nano=0))
-                # print(f"💰 Счет песочницы пополнен на 1 000 000 руб.")
-                
-            except Exception as e:
-                print(f"❌ Ошибка при создании счета: {e}")
-                return
-        else:
-            # Если счета есть, берем первый из них
-            account_id = accounts_list[0].id
-            print(f"✅ Используется существующий счет песочницы: {account_id}")
+        account_id = accounts.accounts[0].id
+        print(f"✅ Используется реальный счёт: {account_id}")
 
-            # Пополняем счёт песочницы (1 000 000 рублей)
-        from t_tech.invest import MoneyValue
+        # Проверяем баланс портфеля (опционально)
         try:
-            client.sandbox.sandbox_pay_in(
-                account_id=account_id,
-                amount=MoneyValue(currency="rub", units=100000, nano=0)
-            )
-            print("💰 Счёт песочницы пополнен на 1 000 000 руб.")
+            portfolio = client.operations.get_portfolio(account_id=account_id)
+            total_amount = 0
+            for position in portfolio.positions:
+                if position.current_price:
+                    price = float(position.current_price.units) + float(position.current_price.nano) / 1e9
+                    total_amount += price * position.quantity.units
+            print(f"💰 Текущий баланс портфеля: {total_amount:.2f} ₽")
         except Exception as e:
-            print(f"⚠️ Ошибка пополнения: {e}")
+            print(f"⚠️ Не удалось получить баланс: {e}")
+
 
         print(f"📊 Торгуем: FIGI={FIGI}")
         print("=" * 50)
+
+        last_info_sent = 0
 
         # Основной торговый цикл
         while True:
             try:
                 # 1. Получаем историю цен
-                candles = get_historical_candles(client, FIGI, days=25)  # используем 25 дней для надёжности
+                candles = get_historical_candles(client, FIGI, days=5)  # используем 25 дней для надёжности
                 if len(candles) < RSI_PERIOD + 1:
                     print("⏳ Недостаточно данных для расчёта RSI...")
                     time.sleep(10)
@@ -297,7 +339,7 @@ def main():
                 # 5. Сигналы на вход по RSI
                 if position["lots"] == 0 and rsi < RSI_OVERSOLD:
                     print(f"🔵 Сигнал ПОКУПКИ (RSI={rsi:.1f} < {RSI_OVERSOLD})")
-                    place_order(client, account_id, "buy", 10)
+                    place_order(client, account_id, "buy", 1)  # количество лотов менять здесь
                     print("✅ Заявка на покупку исполнена")
                 
                 elif position["lots"] > 0 and rsi > RSI_OVERBOUGHT:
@@ -305,9 +347,20 @@ def main():
                     place_order(client, account_id, "sell", position["lots"])
                     print("✅ Позиция закрыта по сигналу RSI")
                 
+                
+                # В основном цикле после получения позиции
+                # Добавьте отправку информации каждые N минут (например, 60)
+                
+                current_time = time.time()
+
+                if current_time - last_info_sent > 3600:  # раз в час
+                    info_message = get_portfolio_info(client, account_id)
+                    send_sync_message(info_message)
+                    last_info_sent = current_time
+
                 # Ждём 30 секунд
                 time.sleep(30)
-                
+
             except KeyboardInterrupt:
                 print("\n👋 Бот остановлен пользователем")
                 break
@@ -381,44 +434,6 @@ def send_sync_message(message):
     except Exception as e:
         print(f"❌ Ошибка при отправке сообщения: {e}")
         return False
-
-async def _send_telegram_message(message):
-    """Отправляет сообщение в Telegram через прокси"""
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        return
-    
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    payload = {
-        "chat_id": TELEGRAM_CHAT_ID,
-        "text": message,
-        "parse_mode": "HTML"
-    }
-    
-    try:
-        # Если прокси не задан — используем обычную сессию
-        if PROXY_URL:
-            connector = ProxyConnector.from_url(PROXY_URL)
-            async with aiohttp.ClientSession(connector=connector) as session:
-                async with session.post(url, json=payload) as resp:
-                    if resp.status != 200:
-                        print(f"Ошибка отправки в Telegram: {resp.status}")
-        else:
-            async with aiohttp.ClientSession() as session:
-                async with session.post(url, json=payload) as resp:
-                    if resp.status != 200:
-                        print(f"Ошибка отправки в Telegram: {resp.status}")
-    except Exception as e:
-        print(f"Ошибка отправки в Telegram: {e}")
-
-def _send_sync_message(message):
-    """Синхронная обёртка для отправки сообщений"""
-    try:
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        loop.run_until_complete(send_telegram_message(message))
-        loop.close()
-    except Exception as e:
-        print(f"Ошибка при отправке сообщения: {e}")
 
 
 # ============================================================
