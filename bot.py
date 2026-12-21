@@ -13,8 +13,8 @@ import asyncio
 import uuid
 
 from t_tech.invest import Client, CandleInterval, OrderDirection, OrderType
-from t_tech.invest import Client
-from t_tech.invest.constants import INVEST_GRPC_API_SANDBOX  # песочница    from t_tech.invest.constants import INVEST_GRPC_API  # боевой
+
+#from t_tech.invest.constants import INVEST_GRPC_API_SANDBOX  # песочница    from t_tech.invest.constants import INVEST_GRPC_API  # боевой
 from t_tech.invest.constants import INVEST_GRPC_API
 
 
@@ -38,11 +38,44 @@ PROXY_URL = os.getenv('PROXY_URL')  # Например: socks5://user:pass@ip:po
 # ============================================================
 # БЛОК 3: НАСТРОЙКИ ТОРГОВОЙ СТРАТЕГИИ
 # ============================================================
+def find_figi_by_ticker(ticker):
+    """
+    Находит FIGI инструмента по его тикеру.
+    Создаёт временное подключение к API для поиска.
+    """
+    if not TOKEN:
+        print("❌ Токен не найден")
+        return None
+    
+    try:
+        # Создаём подключение к API прямо внутри функции
+        with Client(TOKEN, target=INVEST_GRPC_API) as client:
+            # Ищем среди ETF (для TGLD)
+            etfs = client.instruments.etfs()
+            for etf in etfs.instruments:
+                if etf.ticker == ticker.upper():
+                    print(f"✅ Найден FIGI для {ticker}: {etf.figi}")
+                    return etf.figi
+            
+            # Если не нашли среди ETF, ищем среди акций
+            shares = client.instruments.shares()
+            for share in shares.instruments:
+                if share.ticker == ticker.upper():
+                    print(f"✅ Найден FIGI для {ticker}: {share.figi}")
+                    return share.figi
+            
+            print(f"❌ Инструмент {ticker} не найден")
+            return None
+            
+    except Exception as e:
+        print(f"⚠️ Ошибка поиска FIGI: {e}")
+        return None
 
-FIGI = "BBG004730RP0"      # Акции Сбера = BBG004730N88 Акции ГазПрома = BBG004730RP0
-RSI_PERIOD = 14
+FIGI = find_figi_by_ticker("SGZH")      # Акции Сбера = BBG004730N88 Акции ГазПрома = BBG004730RP0
+LOT = 1
+RSI_PERIOD = 30
 RSI_OVERBOUGHT = 70
-RSI_OVERSOLD = 30
+RSI_OVERSOLD = 18
 STOP_LOSS_PCT = 0.02       # 2% стоп-лосс
 TAKE_PROFIT_PCT = 0.03     # 3% тейк-профит
 
@@ -99,23 +132,28 @@ def get_historical_candles(client, figi, days=5):
         print(f"❌ Ошибка получения дневных свечей: {e}")
         return []
 
+def calculate_smma(values, period):
+    """Рассчитывает SMMA (сглаженное скользящее среднее)"""
+    if len(values) < period:
+        return sum(values) / len(values)
+    
+    # Первое значение = SMA
+    smma = sum(values[:period]) / period
+    # Последующие значения по формуле SMMA
+    for i in range(period, len(values)):
+        smma = (smma * (period - 1) + values[i]) / period
+    return smma
 
 def calculate_rsi(prices, period=14):
-    """
-    Рассчитывает индекс относительной силы (RSI) на основе списка цен.
+    """Рассчитывает RSI с использованием SMMA для лучшего соответствия терминалу"""
+    if len(prices) < period + 1:
+        return 50
     
-    Параметры:
-        prices — список цен закрытия (должен быть длиннее period)
-        period — период расчёта (обычно 14)
-    
-    Возвращает:
-        значение RSI от 0 до 100
-    """
     gains = []
     losses = []
     
-    for i in range(1, period + 1):
-        change = prices[-i] - prices[-i - 1]
+    for i in range(1, len(prices)):
+        change = prices[i] - prices[i-1]
         if change > 0:
             gains.append(change)
             losses.append(0)
@@ -123,8 +161,9 @@ def calculate_rsi(prices, period=14):
             gains.append(0)
             losses.append(abs(change))
     
-    avg_gain = sum(gains) / period
-    avg_loss = sum(losses) / period
+    # Используем SMMA вместо SMA
+    avg_gain = calculate_smma(gains, period)
+    avg_loss = calculate_smma(losses, period)
     
     if avg_loss == 0:
         return 100
@@ -133,10 +172,54 @@ def calculate_rsi(prices, period=14):
     rsi = 100 - (100 / (1 + rs))
     return rsi
 
+def calculate_sma(prices, period=200):
+    """
+    Рассчитывает простую скользящую среднюю (SMA).
+    
+    Параметры:
+        prices — список цен закрытия (должен быть длиннее period)
+        period — период расчёта (200 для долгосрочного тренда)
+    
+    Возвращает:
+        значение SMA или None, если данных недостаточно
+    """
+    if len(prices) < period:
+        return None
+    
+    # Берём последние `period` цен и считаем среднее
+    return sum(prices[-period:]) / period
+
+
+def get_daily_candles(client, figi, days=250):
+    """
+    Получает дневные свечи для расчёта SMA.
+    Нужно ~250 торговых дней для 200-периодной SMA.
+    """
+    try:
+        response = client.market_data.get_candles(
+            figi=figi,
+            from_=dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days),
+            to=dt.datetime.now(dt.timezone.utc),
+            interval=CandleInterval.CANDLE_INTERVAL_DAY
+        )
+        
+        if len(response.candles) > 0:
+            closes = [float(candle.close.units) + float(candle.close.nano) / 1e9 
+                      for candle in response.candles]
+            print(f"📊 Получено {len(closes)} дневных свечей для SMA")
+            return closes
+        else:
+            print("⚠️ Нет дневных данных")
+            return []
+            
+    except Exception as e:
+        print(f"⚠️ Ошибка получения дневных свечей: {e}")
+        return []
 
 # ============================================================
 # БЛОК 5: ФУНКЦИИ ДЛЯ РАБОТЫ С ПОЗИЦИЯМИ И ЗАЯВКАМИ
 # ============================================================
+
 
 def get_position(client, account_id):
     """
@@ -227,35 +310,28 @@ def get_portfolio_info(client, account_id):
         return f"❌ Ошибка получения портфеля: {e}"
 
 def place_order(client, account_id, order_type, lots):
-    """
-    Выставляет рыночную заявку на покупку или продажу.
+    """Выставляет рыночную заявку только если lots > 0"""
+    if lots <= 0:
+        print(f"⚠️ Попытка {order_type} с lots={lots} — пропускаем")
+        return None
     
-    Параметры:
-        client — подключение к T-Invest API
-        account_id — идентификатор счёта
-        order_type — 'buy' или 'sell'
-        lots — количество лотов
+    direction = OrderDirection.ORDER_DIRECTION_BUY if order_type == "buy" else OrderDirection.ORDER_DIRECTION_SELL
+    order_id = str(uuid.uuid4())
     
-    Возвращает:
-        объект ответа биржи
-    """
-    if order_type == "buy":
-        direction = OrderDirection.ORDER_DIRECTION_BUY
-    else:
-        direction = OrderDirection.ORDER_DIRECTION_SELL
-    
-    order_id = str(uuid.uuid4())   #order_id = str(int(time.time() * 1000))
-    
-    order = client.orders.post_order(
-        figi=FIGI,
-        quantity=lots,
-        price=None,
-        direction=direction,
-        account_id=account_id,
-        order_type=OrderType.ORDER_TYPE_MARKET,
-        order_id=order_id
-    )
-    return order
+    try:
+        order = client.orders.post_order(
+            figi=FIGI,
+            quantity=lots,
+            price=None,
+            direction=direction,
+            account_id=account_id,
+            order_type=OrderType.ORDER_TYPE_MARKET,
+            order_id=order_id
+        )
+        return order
+    except Exception as e:
+        print(f"❌ Ошибка заявки {order_type}: {e}")
+        return None
 
 
 # ============================================================
@@ -300,6 +376,7 @@ def main():
 
         # Основной торговый цикл
         while True:
+            lot = LOT
             try:
                 # 1. Получаем историю цен
                 candles = get_historical_candles(client, FIGI, days=5)  # используем 25 дней для надёжности
@@ -319,34 +396,64 @@ def main():
                 # 4. Проверяем стоп-лосс и тейк-профит
                 if position["lots"] > 0:
                     entry_price = position["avg_price"]
+                    print("Текущая цена:", entry_price)
                     
+
+                    
+
                     # Стоп-лосс
                     if current_price <= entry_price * (1 - STOP_LOSS_PCT):
                         print(f"🛑 Стоп-лосс! Цена {current_price:.2f} ≤ {entry_price * (1 - STOP_LOSS_PCT):.2f}")
-                        place_order(client, account_id, "sell", position["lots"])
+                        place_order(client, account_id, "sell", lot)
                         print("✅ Позиция закрыта по стоп-лоссу")
+                        info_message = f"✅ Позиция закрыта по стоп-лоссу\n"
+                        info_message += f"<b>─────────────────</b>\n"
+                        send_sync_message(info_message)
                         time.sleep(5)
                         continue
                     
                     # Тейк-профит
-                    if current_price >= entry_price * (1 + TAKE_PROFIT_PCT):
-                        print(f"💰 Тейк-профит! Цена {current_price:.2f} ≥ {entry_price * (1 + TAKE_PROFIT_PCT):.2f}")
-                        place_order(client, account_id, "sell", position["lots"])
-                        print("✅ Позиция закрыта по тейк-профиту")
-                        time.sleep(5)
-                        continue
+                    #if current_price >= entry_price * (1 + TAKE_PROFIT_PCT):
+                        #pass
+                        #print(f"💰 Тейк-профит! Цена {current_price:.2f} ≥ {entry_price * (1 + TAKE_PROFIT_PCT):.2f}")
+                        #place_order(client, account_id, "sell", lot)
+                        #print("✅ Позиция закрыта по тейк-профиту")
+                        #info_message = f"✅ Позиция закрыта по тейк-профиту\n"
+                        #info_message += f"<b>─────────────────</b>\n"
+                        #send_sync_message(info_message)
+                        #time.sleep(5)
+                        #continue
                 
-                # 5. Сигналы на вход по RSI
-                if position["lots"] == 0 and rsi < RSI_OVERSOLD:
-                    print(f"🔵 Сигнал ПОКУПКИ (RSI={rsi:.1f} < {RSI_OVERSOLD})")
-                    place_order(client, account_id, "buy", 1)  # количество лотов менять здесь
-                    print("✅ Заявка на покупку исполнена")
-                
-                elif position["lots"] > 0 and rsi > RSI_OVERBOUGHT:
-                    print(f"🔴 Сигнал ПРОДАЖИ (RSI={rsi:.1f} > {RSI_OVERBOUGHT})")
-                    place_order(client, account_id, "sell", position["lots"])
-                    print("✅ Позиция закрыта по сигналу RSI")
-                
+                # 5. Сигналы на вход по RSI + фильтр тренда (SMA 200)
+                if rsi < RSI_OVERSOLD:
+                    if position["lots"] == 0:
+                        # Получаем дневные свечи для SMA
+                        daily_candles = get_daily_candles(client, FIGI, days=250)
+                        sma_200 = calculate_sma(daily_candles, 200)
+                        
+                        if sma_200 is None:
+                            print("⏳ Недостаточно данных для SMA 200, пропускаем сигнал")
+                        elif current_price > sma_200:
+                            print(f"🔵 Сигнал ПОКУПКИ (RSI={rsi:.1f} < {RSI_OVERSOLD}, цена {current_price:.2f} > SMA200 {sma_200:.2f})")
+                            place_order(client, account_id, "buy", 1)
+                            print("✅ Заявка на покупку исполнена")
+                        else:
+                            print(f"⚠️ Сигнал покупки проигнорирован: цена {current_price:.2f} ниже SMA200 {sma_200:.2f} (падающий тренд)")
+                    else:
+                        print(f"ℹ️ Сигнал покупки, но позиция уже есть")
+
+                elif rsi > RSI_OVERBOUGHT:
+                    if position["lots"] > 0:
+                        print(f"🔴 Сигнал ПРОДАЖИ (RSI={rsi:.1f} > {RSI_OVERBOUGHT})")
+                        print(f"📦 Продаём {str(lot)} лотов")
+                        place_order(client, account_id, "sell", lot) # количество лотов на продажу менять здесь
+                        print("✅ Заявка на продажу исполнена")
+                        info_message = f"✅ Заявка на продажу исполнена по RSI\n"
+                        info_message += f"<b>─────────────────</b>\n"
+                        send_sync_message(info_message)
+                    else:
+                        print(f"ℹ️ Сигнал продажи, но позиции нет (RSI={rsi:.1f})")
+
                 
                 # В основном цикле после получения позиции
                 # Добавьте отправку информации каждые N минут (например, 60)
