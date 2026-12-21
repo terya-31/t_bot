@@ -45,7 +45,7 @@ TARGET = INVEST_GRPC_API_SANDBOX if USE_SANDBOX else INVEST_GRPC_API
 # ---------- Инструменты ----------
 # Тикер -> параметры. FIGI резолвится при старте.
 INSTRUMENTS = {
-    "SGZH": {
+    "FEES": {
         "lot": 1,                 # минимальный шаг докупки (лотов)
         "entry_rub": 5000,        # целевая сумма входа, ₽ (если задано — lot игнорируется)
         "max_lots": 5,            # максимум лотов в позиции
@@ -56,7 +56,7 @@ INSTRUMENTS = {
         "take_profit_pct": 0.03,
         "buy_on_dip": True,       # докупать ли при повторном сигнале
     },
-    "GAZP": {
+    "HYDR": {
         "lot": 1,
         "entry_rub": 5000,
         "max_lots": 5,
@@ -67,7 +67,7 @@ INSTRUMENTS = {
         "take_profit_pct": 0.03,
         "buy_on_dip": True,
     },
-    "SBER": {
+    "FIXR": {
         "lot": 1,
         "entry_rub": 5000,
         "max_lots": 5,
@@ -523,8 +523,32 @@ def main():
 
                             else:
                                 logger.info(f"ℹ️ {ticker} RSI={rsi:.1f} price={price:.2f} pos={pos['lots']}")
+                    
+
+                    # 5. Информационное сообщение раз в час
+                    now = time.time()
+                    if now - STATE["last_info_sent"] > INFO_INTERVAL_SEC:
+                        send_sync_message(build_portfolio_message(client, account_id, positions))
+                        STATE["last_info_sent"] = now
+
+                    time.sleep(LOOP_SLEEP_SEC)
+
+                except KeyboardInterrupt:
+                    logger.info("👋 Остановлено пользователем")
+                    break
+                except UnauthenticatedError as e:
+                    logger.error(f"❌ Токен недействителен: {e}. Останавливаем бота.")
+                    send_sync_message("❌ Токен недействителен, бот остановлен")
+                    break
+                except RequestError as e:
+                    logger.warning(f"⚠️ Ошибка API: {e}")
+                    time.sleep(60)
+                except Exception as e:
+                    logger.exception(f"⚠️ Непредвиденная ошибка: {e}")
+                    time.sleep(30)
 
     except UnauthenticatedError as e:
         logger.error(f"❌ Токен недействителен при старте: {e}")
         send_sync_message("❌ Токен недействителен, бот не запущен")
 
+if __name__ == "__main__": main()
