@@ -1,4 +1,4 @@
-tinkoff-investments==1.0.5
+https://github.com/Invest-SDK/invest-python/raw/refs/heads/master/t_tech_investments-1.51.0-py3-none-any.whl
 aiogram==3.17.0
 python-dotenv==1.0.0
 beautifulsoup4==4.13.3
