@@ -9,7 +9,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Устанавливаем pip и зависимости
 COPY requirements.txt .
 RUN pip install --upgrade pip && \
-    pip install --index-url https://opensource.tbank.ru/api/v4/projects/238/packages/pypi/simple t-tech-investments==1.49.0 && \
+    pip install https://github.com/Invest-SDK/invest-python/raw/refs/heads/master/t_tech_investments-1.51.0-py3-none-any.whl && \
     pip install python-dotenv grpcio protobuf sentry-sdk python-dateutil cachetools==5.5.2 deprecation aiohttp aiohttp-socks requests
 
 # Копируем код приложения
