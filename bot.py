@@ -1,551 +1,530 @@
-# ============================================================
-# БЛОК 1: ИМПОРТ НЕОБХОДИМЫХ БИБЛИОТЕК
-# ============================================================
-
 import os
 import time
 import datetime as dt
+import logging
+from logging.handlers import RotatingFileHandler
 from dotenv import load_dotenv
 
 import aiohttp
-from aiohttp_socks import ProxyConnector
 import asyncio
 import uuid
 
-from t_tech.invest import Client, CandleInterval, OrderDirection, OrderType
+from t_tech.invest import Client, CandleInterval, OrderDirection, OrderType, InstrumentIdType
+from t_tech.invest.constants import INVEST_GRPC_API, INVEST_GRPC_API_SANDBOX
+from t_tech.invest.exceptions import UnauthenticatedError, RequestError
 
-#from t_tech.invest.constants import INVEST_GRPC_API_SANDBOX  # песочница    from t_tech.invest.constants import INVEST_GRPC_API  # боевой
-from t_tech.invest.constants import INVEST_GRPC_API
+# ---------- Логирование ----------
+logger = logging.getLogger("bot")
+logger.setLevel(logging.INFO)
+fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
+sh = logging.StreamHandler()
+sh.setFormatter(fmt)
+logger.addHandler(sh)
+try:
+    fh = RotatingFileHandler("/app/bot.log", maxBytes=5_000_000, backupCount=3)
+    fh.setFormatter(fmt)
+    logger.addHandler(fh)
+except Exception:
+    pass
 
-
-
-# ============================================================
-# БЛОК 2: ЗАГРУЗКА ПЕРЕМЕННЫХ ОКРУЖЕНИЯ ИЗ ФАЙЛА .env
-# ============================================================
-
-# Загружаем переменные окружения (только для локальной разработки)
-if os.path.exists('.env'):
+# ---------- .env ----------
+if os.path.exists(".env"):
     load_dotenv()
 else:
-    print("ℹ️ Файл .env не найден, используются системные переменные окружения")
-TOKEN = os.getenv('INVEST_TOKEN')
+    logger.info("Файл .env не найден, используются системные переменные окружения")
 
-# ========== TELEGRAM УВЕДОМЛЕНИЯ ==========
-TELEGRAM_BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN')
-TELEGRAM_CHAT_ID = os.getenv('TELEGRAM_CHAT_ID')
-PROXY_URL = os.getenv('PROXY_URL')  # Например: socks5://user:pass@ip:port
+TOKEN = os.getenv("INVEST_TOKEN")
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
+PROXY_URL = os.getenv("PROXY_URL")
+USE_SANDBOX = os.getenv("USE_SANDBOX", "false").lower() == "true"
+ACCOUNT_ID = os.getenv("ACCOUNT_ID")  # если задан — используем его, иначе первый
 
-# ============================================================
-# БЛОК 3: НАСТРОЙКИ ТОРГОВОЙ СТРАТЕГИИ
-# ============================================================
-def find_figi_by_ticker(ticker):
-    """
-    Находит FIGI инструмента по его тикеру.
-    Создаёт временное подключение к API для поиска.
-    """
-    if not TOKEN:
-        print("❌ Токен не найден")
-        return None
-    
+TARGET = INVEST_GRPC_API_SANDBOX if USE_SANDBOX else INVEST_GRPC_API
+
+# ---------- Инструменты ----------
+# Тикер -> параметры. FIGI резолвится при старте.
+INSTRUMENTS = {
+    "SGZH": {
+        "lot": 1,                 # минимальный шаг докупки (лотов)
+        "entry_rub": 5000,        # целевая сумма входа, ₽ (если задано — lot игнорируется)
+        "max_lots": 5,            # максимум лотов в позиции
+        "rsi_period": 30,
+        "rsi_oversold": 18,
+        "rsi_overbought": 70,
+        "stop_loss_pct": 0.02,
+        "take_profit_pct": 0.03,
+        "buy_on_dip": True,       # докупать ли при повторном сигнале
+    },
+    "GAZP": {
+        "lot": 1,
+        "entry_rub": 5000,
+        "max_lots": 5,
+        "rsi_period": 30,
+        "rsi_oversold": 18,
+        "rsi_overbought": 70,
+        "stop_loss_pct": 0.02,
+        "take_profit_pct": 0.03,
+        "buy_on_dip": True,
+    },
+    "SBER": {
+        "lot": 1,
+        "entry_rub": 5000,
+        "max_lots": 5,
+        "rsi_period": 30,
+        "rsi_oversold": 18,
+        "rsi_overbought": 70,
+        "stop_loss_pct": 0.02,
+        "take_profit_pct": 0.03,
+        "buy_on_dip": True,
+    },
+}
+
+# ---------- Глобальные лимиты ----------
+MAX_DAILY_LOSS_PCT = 0.05        # 5% от стоимости портфеля — стоп торговли на день
+MAX_TRADES_PER_DAY = 20
+INFO_INTERVAL_SEC = 3600         # уведомление о портфеле раз в час
+LOOP_SLEEP_SEC = 30
+TRADING_TZ = dt.timezone(dt.timedelta(hours=3))  # MSK
+TRADING_START = dt.time(10, 0)
+TRADING_END = dt.time(18, 50)
+
+# ---------- Состояние ----------
+STATE = {
+    "last_info_sent": 0,
+    "trades_today": 0,
+    "daily_pnl": 0.0,
+    "day": dt.datetime.now(TRADING_TZ).date(),
+    "last_known_price": {},   # figi -> float
+    "figi_map": {},           # ticker -> figi
+}
+
+def quotation_to_float(q):
+    return float(q.units) + float(q.nano) / 1e9
+
+
+def is_trading_time():
+    now = dt.datetime.now(TRADING_TZ)
+    if now.weekday() >= 5:
+        return False
+    return TRADING_START <= now.time() <= TRADING_END
+
+
+def reset_daily_if_needed():
+    today = dt.datetime.now(TRADING_TZ).date()
+    if STATE["day"] != today:
+        STATE["day"] = today
+        STATE["trades_today"] = 0
+        STATE["daily_pnl"] = 0.0
+        logger.info("Сброшены дневные счётчики")
+
+
+def resolve_figis(client):
+    """Резолвит FIGI для всех тикеров из INSTRUMENTS. Возвращает dict ticker->figi."""
+    result = {}
     try:
-        # Создаём подключение к API прямо внутри функции
-        with Client(TOKEN, target=INVEST_GRPC_API) as client:
-            # Ищем среди ETF (для TGLD)
-            etfs = client.instruments.etfs()
-            for etf in etfs.instruments:
-                if etf.ticker == ticker.upper():
-                    print(f"✅ Найден FIGI для {ticker}: {etf.figi}")
-                    return etf.figi
-            
-            # Если не нашли среди ETF, ищем среди акций
-            shares = client.instruments.shares()
-            for share in shares.instruments:
-                if share.ticker == ticker.upper():
-                    print(f"✅ Найден FIGI для {ticker}: {share.figi}")
-                    return share.figi
-            
-            print(f"❌ Инструмент {ticker} не найден")
-            return None
-            
+        shares = client.instruments.shares()
+        etfs = client.instruments.etfs()
+        all_inst = list(shares.instruments) + list(etfs.instruments)
+        by_ticker = {i.ticker.upper(): i.figi for i in all_inst}
+        for ticker in INSTRUMENTS:
+            figi = by_ticker.get(ticker.upper())
+            if figi:
+                result[ticker] = figi
+                logger.info(f"✅ {ticker} -> {figi}")
+            else:
+                logger.warning(f"❌ Тикер {ticker} не найден")
+    except UnauthenticatedError:
+        raise
     except Exception as e:
-        print(f"⚠️ Ошибка поиска FIGI: {e}")
-        return None
+        logger.error(f"Ошибка резолва FIGI: {e}")
+    return result
 
-FIGI = find_figi_by_ticker("SGZH")      # Акции Сбера = BBG004730N88 Акции ГазПрома = BBG004730RP0
-LOT = 1
-RSI_PERIOD = 30
-RSI_OVERBOUGHT = 70
-RSI_OVERSOLD = 18
-STOP_LOSS_PCT = 0.02       # 2% стоп-лосс
-TAKE_PROFIT_PCT = 0.03     # 3% тейк-профит
-
-
-# ============================================================
-# БЛОК 4: ФУНКЦИИ ДЛЯ ТЕХНИЧЕСКОГО АНАЛИЗА
-# ============================================================
-
-def get_historical_candles(client, figi, days=5):
-    """
-    Получает исторические свечи.
-    Для 5-минутных свечей безопасный максимум — 5-7 дней.
-    """
-    
-    # Пробуем получить 5-минутные свечи (только за 5 дней)
+def get_candles(client, figi, interval, days):
     try:
         response = client.market_data.get_candles(
             figi=figi,
             from_=dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days),
             to=dt.datetime.now(dt.timezone.utc),
-            interval=CandleInterval.CANDLE_INTERVAL_5_MIN
+            interval=interval,
         )
-        
-        if len(response.candles) > 0:
-            closes = [float(candle.close.units) + float(candle.close.nano) / 1e9 
-                      for candle in response.candles]
-            print(f"📊 Получено {len(closes)} свечей (5 мин, {days} дней)")
-            return closes
-        else:
-            print(f"⚠️ Нет данных за {days} дней")
-            
+        closes = [quotation_to_float(c.close) for c in response.candles]
+        return closes
+    except UnauthenticatedError:
+        raise
     except Exception as e:
-        print(f"⚠️ 5-минутные свечи не получены: {e}")
-    
-    # Если не получилось — пробуем дневные свечи
-    try:
-        response = client.market_data.get_candles(
-            figi=figi,
-            from_=dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=30),
-            to=dt.datetime.now(dt.timezone.utc),
-            interval=CandleInterval.CANDLE_INTERVAL_DAY
-        )
-        
-        if len(response.candles) > 0:
-            closes = [float(candle.close.units) + float(candle.close.nano) / 1e9 
-                      for candle in response.candles]
-            print(f"📊 Получено {len(closes)} дневных свечей")
-            return closes
-        else:
-            print("❌ Нет дневных данных")
-            return []
-            
-    except Exception as e:
-        print(f"❌ Ошибка получения дневных свечей: {e}")
+        logger.warning(f"Ошибка свечей {figi}: {e}")
         return []
 
+
+def get_last_price(client, figi):
+    try:
+        resp = client.market_data.get_last_prices(figi=[figi])
+        if resp.last_prices:
+            return quotation_to_float(resp.last_prices[0].price)
+    except UnauthenticatedError:
+        raise
+    except Exception as e:
+        logger.warning(f"Ошибка last_price {figi}: {e}")
+    return None
+
+
 def calculate_smma(values, period):
-    """Рассчитывает SMMA (сглаженное скользящее среднее)"""
     if len(values) < period:
         return sum(values) / len(values)
-    
-    # Первое значение = SMA
     smma = sum(values[:period]) / period
-    # Последующие значения по формуле SMMA
     for i in range(period, len(values)):
         smma = (smma * (period - 1) + values[i]) / period
     return smma
 
+
 def calculate_rsi(prices, period=14):
-    """Рассчитывает RSI с использованием SMMA для лучшего соответствия терминалу"""
     if len(prices) < period + 1:
         return 50
-    
-    gains = []
-    losses = []
-    
+    gains, losses = [], []
     for i in range(1, len(prices)):
-        change = prices[i] - prices[i-1]
-        if change > 0:
-            gains.append(change)
-            losses.append(0)
-        else:
-            gains.append(0)
-            losses.append(abs(change))
-    
-    # Используем SMMA вместо SMA
+        change = prices[i] - prices[i - 1]
+        gains.append(max(change, 0))
+        losses.append(max(-change, 0))
     avg_gain = calculate_smma(gains, period)
     avg_loss = calculate_smma(losses, period)
-    
     if avg_loss == 0:
         return 100
-    
     rs = avg_gain / avg_loss
-    rsi = 100 - (100 / (1 + rs))
-    return rsi
+    return 100 - (100 / (1 + rs))
+
 
 def calculate_sma(prices, period=200):
-    """
-    Рассчитывает простую скользящую среднюю (SMA).
-    
-    Параметры:
-        prices — список цен закрытия (должен быть длиннее period)
-        period — период расчёта (200 для долгосрочного тренда)
-    
-    Возвращает:
-        значение SMA или None, если данных недостаточно
-    """
     if len(prices) < period:
         return None
-    
-    # Берём последние `period` цен и считаем среднее
     return sum(prices[-period:]) / period
 
-
-def get_daily_candles(client, figi, days=250):
-    """
-    Получает дневные свечи для расчёта SMA.
-    Нужно ~250 торговых дней для 200-периодной SMA.
-    """
-    try:
-        response = client.market_data.get_candles(
-            figi=figi,
-            from_=dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days),
-            to=dt.datetime.now(dt.timezone.utc),
-            interval=CandleInterval.CANDLE_INTERVAL_DAY
-        )
-        
-        if len(response.candles) > 0:
-            closes = [float(candle.close.units) + float(candle.close.nano) / 1e9 
-                      for candle in response.candles]
-            print(f"📊 Получено {len(closes)} дневных свечей для SMA")
-            return closes
-        else:
-            print("⚠️ Нет дневных данных")
-            return []
-            
-    except Exception as e:
-        print(f"⚠️ Ошибка получения дневных свечей: {e}")
-        return []
-
-# ============================================================
-# БЛОК 5: ФУНКЦИИ ДЛЯ РАБОТЫ С ПОЗИЦИЯМИ И ЗАЯВКАМИ
-# ============================================================
-
-
-def get_position(client, account_id):
-    """
-    Проверяет, есть ли у нас открытая позиция по выбранному FIGI.
-    
-    Параметры:
-        client — подключение к T-Invest API
-        account_id — идентификатор брокерского счёта
-    
-    Возвращает:
-        словарь с количеством лотов и средней ценой входа
-        если позиции нет — {'lots': 0, 'avg_price': 0}
-    """
-    positions = client.operations.get_portfolio(account_id=account_id)
-    
-    for position in positions.positions:
-        if position.figi == FIGI:
-            avg_price = (float(position.average_position_price.units) + 
-                         float(position.average_position_price.nano) / 1e9)
-            return {
-                "lots": position.quantity.units,
-                "avg_price": avg_price
-            }
-    
-    return {"lots": 0, "avg_price": 0}
-
-def get_portfolio_info(client, account_id):
-    """Получает информацию о портфеле и возвращает форматированную строку"""
+def get_positions_map(client, account_id):
+    """Возвращает {figi: {'lots': int, 'avg_price': float}}."""
+    result = {}
     try:
         portfolio = client.operations.get_portfolio(account_id=account_id)
-        
-        total_amount = 0
-        positions_list = []
-        
-        for position in portfolio.positions:
-            if position.figi == FIGI:
-                # Наша позиция
-                current_price = position.current_price
-                if current_price:
-                    price = float(current_price.units) + float(current_price.nano) / 1e9
-                else:
-                    price = 0
-                
-                quantity = position.quantity.units
-                avg_price = float(position.average_position_price.units) + float(position.average_position_price.nano) / 1e9
-                current_value = price * quantity
-                
-                if quantity > 0:
-                    profit_pct = ((price - avg_price) / avg_price * 100) if avg_price > 0 else 0
-                    positions_list.append(
-                        f"📈 {FIGI[:8]}...\n"
-                        f"   Количество: {quantity} лот(ов)\n"
-                        f"   Средняя цена: {avg_price:.2f} ₽\n"
-                        f"   Текущая цена: {price:.2f} ₽\n"
-                        f"   Прибыль: {profit_pct:+.2f}%"
-                    )
-                
-                total_amount += current_value
-            else:
-                # Другие позиции в портфеле
-                if position.current_price:
-                    price = float(position.current_price.units) + float(position.current_price.nano) / 1e9
-                    quantity = position.quantity.units
-                    total_amount += price * quantity
-        
-        # Формируем сообщение
-        message = f"<b>💰 СОСТОЯНИЕ ПОРТФЕЛЯ</b>\n"
-        message += f"<b>─────────────────</b>\n"
-        message += f"📊 Общая стоимость: {total_amount:.2f} ₽\n\n"
-        
-        if positions_list:
-            message += f"<b>📦 Наши позиции ({FIGI}):</b>\n"
-            message += "\n".join(positions_list)
-        else:
-            message += f"📭 Позиций по {FIGI} нет\n"
-        
-        # Добавляем информацию о боте
-        message += f"\n<b>🤖 Параметры бота:</b>\n"
-        message += f"• FIGI: {FIGI}\n"
-        message += f"• RSI период: {RSI_PERIOD}\n"
-        message += f"• Уровни: {RSI_OVERSOLD} / {RSI_OVERBOUGHT}\n"
-        message += f"• Стоп-лосс: {STOP_LOSS_PCT*100}%\n"
-        message += f"• Тейк-профит: {TAKE_PROFIT_PCT*100}%\n"
-        
-        return message
-        
+        for p in portfolio.positions:
+            if p.quantity.units > 0:
+                result[p.figi] = {
+                    "lots": p.quantity.units,
+                    "avg_price": quotation_to_float(p.average_position_price),
+                }
+    except UnauthenticatedError:
+        raise
     except Exception as e:
-        return f"❌ Ошибка получения портфеля: {e}"
+        logger.error(f"Ошибка портфеля: {e}")
+    return result
 
-def place_order(client, account_id, order_type, lots):
-    """Выставляет рыночную заявку только если lots > 0"""
+
+def get_portfolio_value(client, account_id):
+    try:
+        portfolio = client.operations.get_portfolio(account_id=account_id)
+        total = 0.0
+        for p in portfolio.positions:
+            if p.current_price and p.quantity.units:
+                total += quotation_to_float(p.current_price) * p.quantity.units
+        return total
+    except Exception:
+        return 0.0
+
+
+def place_order(client, account_id, figi, direction, lots):
     if lots <= 0:
-        print(f"⚠️ Попытка {order_type} с lots={lots} — пропускаем")
         return None
-    
-    direction = OrderDirection.ORDER_DIRECTION_BUY if order_type == "buy" else OrderDirection.ORDER_DIRECTION_SELL
+    d = OrderDirection.ORDER_DIRECTION_BUY if direction == "buy" else OrderDirection.ORDER_DIRECTION_SELL
     order_id = str(uuid.uuid4())
-    
     try:
         order = client.orders.post_order(
-            figi=FIGI,
+            figi=figi,
             quantity=lots,
             price=None,
-            direction=direction,
+            direction=d,
             account_id=account_id,
             order_type=OrderType.ORDER_TYPE_MARKET,
-            order_id=order_id
+            order_id=order_id,
         )
+        STATE["trades_today"] += 1
+        logger.info(f"✅ Заявка {direction} {figi} x{lots} исполнена (id={order_id})")
         return order
+    except UnauthenticatedError:
+        raise
     except Exception as e:
-        print(f"❌ Ошибка заявки {order_type}: {e}")
+        logger.error(f"❌ Ошибка заявки {direction} {figi}: {e}")
         return None
 
+def check_exits(client, account_id, positions):
+    """
+    Проверяет стоп-лосс и тейк-профит по всем инструментам.
+    Использует get_last_prices, поэтому не зависит от свечей.
+    Возвращает список сообщений для Telegram.
+    """
+    messages = []
+    for ticker, figi in STATE["figi_map"].items():
+        pos = positions.get(figi)
+        if not pos or pos["lots"] <= 0:
+            continue
+        cfg = INSTRUMENTS[ticker]
+        price = get_last_price(client, figi)
+        if price is None:
+            continue
+        STATE["last_known_price"][figi] = price
+        entry = pos["avg_price"]
+        if entry <= 0:
+            continue
 
-# ============================================================
-# БЛОК 6: ОСНОВНАЯ ФУНКЦИЯ (ТОРГОВЫЙ БОТ)
-# ============================================================
+        if price <= entry * (1 - cfg["stop_loss_pct"]):
+            logger.info(f"🛑 Стоп-лосс {ticker}: {price:.2f} <= {entry*(1-cfg['stop_loss_pct']):.2f}")
+            place_order(client, account_id, figi, "sell", pos["lots"])
+            messages.append(
+                f"🛑 <b>Стоп-лосс {ticker}</b>\n"
+                f"Цена: {price:.2f} ₽ (вход {entry:.2f} ₽)\n"
+                f"Продано лотов: {pos['lots']}"
+            )
+            continue
 
-def main():
-    print("🚀 Запуск торгового бота")
-    print("=" * 50)
-    if not TOKEN:
-        print("❌ Ошибка: токен не найден.")
-        return
-
-    # Подключаемся к API песочницы
-    with Client(TOKEN, target=INVEST_GRPC_API) as client:              # with Client(TOKEN, target=INVEST_GRPC_API_SANDBOX) as client:
-        # Для реального счёта получаем список брокерских счетов
-        accounts = client.users.get_accounts()
-        if not accounts.accounts:
-            print("❌ Нет доступных счетов")
-            return
-
-        account_id = accounts.accounts[0].id
-        print(f"✅ Используется реальный счёт: {account_id}")
-
-        # Проверяем баланс портфеля (опционально)
-        try:
-            portfolio = client.operations.get_portfolio(account_id=account_id)
-            total_amount = 0
-            for position in portfolio.positions:
-                if position.current_price:
-                    price = float(position.current_price.units) + float(position.current_price.nano) / 1e9
-                    total_amount += price * position.quantity.units
-            print(f"💰 Текущий баланс портфеля: {total_amount:.2f} ₽")
-        except Exception as e:
-            print(f"⚠️ Не удалось получить баланс: {e}")
-
-
-        print(f"📊 Торгуем: FIGI={FIGI}")
-        print("=" * 50)
-
-        last_info_sent = 0
-
-        # Основной торговый цикл
-        while True:
-            lot = LOT
-            try:
-                # 1. Получаем историю цен
-                candles = get_historical_candles(client, FIGI, days=5)  # используем 25 дней для надёжности
-                if len(candles) < RSI_PERIOD + 1:
-                    print("⏳ Недостаточно данных для расчёта RSI...")
-                    time.sleep(10)
-                    continue
-                
-                # 2. Считаем RSI и текущую цену
-                rsi = calculate_rsi(candles, RSI_PERIOD)
-                current_price = candles[-1]
-                print(f"📈 Текущая цена: {current_price:.2f} | RSI: {rsi:.1f}")
-                
-                # 3. Получаем текущую позицию
-                position = get_position(client, account_id)
-                
-                # 4. Проверяем стоп-лосс и тейк-профит
-                if position["lots"] > 0:
-                    entry_price = position["avg_price"]
-                    print("Текущая цена:", entry_price)
-                    
-
-                    
-
-                    # Стоп-лосс
-                    if current_price <= entry_price * (1 - STOP_LOSS_PCT):
-                        print(f"🛑 Стоп-лосс! Цена {current_price:.2f} ≤ {entry_price * (1 - STOP_LOSS_PCT):.2f}")
-                        place_order(client, account_id, "sell", lot)
-                        print("✅ Позиция закрыта по стоп-лоссу")
-                        info_message = f"✅ Позиция закрыта по стоп-лоссу\n"
-                        info_message += f"<b>─────────────────</b>\n"
-                        send_sync_message(info_message)
-                        time.sleep(5)
-                        continue
-                    
-                    # Тейк-профит
-                    #if current_price >= entry_price * (1 + TAKE_PROFIT_PCT):
-                        #pass
-                        #print(f"💰 Тейк-профит! Цена {current_price:.2f} ≥ {entry_price * (1 + TAKE_PROFIT_PCT):.2f}")
-                        #place_order(client, account_id, "sell", lot)
-                        #print("✅ Позиция закрыта по тейк-профиту")
-                        #info_message = f"✅ Позиция закрыта по тейк-профиту\n"
-                        #info_message += f"<b>─────────────────</b>\n"
-                        #send_sync_message(info_message)
-                        #time.sleep(5)
-                        #continue
-                
-                # 5. Сигналы на вход по RSI + фильтр тренда (SMA 200)
-                if rsi < RSI_OVERSOLD:
-                    if position["lots"] == 0:
-                        # Получаем дневные свечи для SMA
-                        daily_candles = get_daily_candles(client, FIGI, days=250)
-                        sma_200 = calculate_sma(daily_candles, 200)
-                        
-                        if sma_200 is None:
-                            print("⏳ Недостаточно данных для SMA 200, пропускаем сигнал")
-                        elif current_price > sma_200:
-                            print(f"🔵 Сигнал ПОКУПКИ (RSI={rsi:.1f} < {RSI_OVERSOLD}, цена {current_price:.2f} > SMA200 {sma_200:.2f})")
-                            place_order(client, account_id, "buy", 1)
-                            print("✅ Заявка на покупку исполнена")
-                        else:
-                            print(f"⚠️ Сигнал покупки проигнорирован: цена {current_price:.2f} ниже SMA200 {sma_200:.2f} (падающий тренд)")
-                    else:
-                        print(f"ℹ️ Сигнал покупки, но позиция уже есть")
-
-                elif rsi > RSI_OVERBOUGHT:
-                    if position["lots"] > 0:
-                        print(f"🔴 Сигнал ПРОДАЖИ (RSI={rsi:.1f} > {RSI_OVERBOUGHT})")
-                        print(f"📦 Продаём {str(lot)} лотов")
-                        place_order(client, account_id, "sell", lot) # количество лотов на продажу менять здесь
-                        print("✅ Заявка на продажу исполнена")
-                        info_message = f"✅ Заявка на продажу исполнена по RSI\n"
-                        info_message += f"<b>─────────────────</b>\n"
-                        send_sync_message(info_message)
-                    else:
-                        print(f"ℹ️ Сигнал продажи, но позиции нет (RSI={rsi:.1f})")
-
-                
-                # В основном цикле после получения позиции
-                # Добавьте отправку информации каждые N минут (например, 60)
-                
-                current_time = time.time()
-
-                if current_time - last_info_sent > 3600:  # раз в час
-                    info_message = get_portfolio_info(client, account_id)
-                    send_sync_message(info_message)
-                    last_info_sent = current_time
-
-                # Ждём 30 секунд
-                time.sleep(30)
-
-            except KeyboardInterrupt:
-                print("\n👋 Бот остановлен пользователем")
-                break
-            except Exception as e:
-                print(f"⚠️ Ошибка: {e}")
-                time.sleep(30)
+        if price >= entry * (1 + cfg["take_profit_pct"]):
+            logger.info(f"💰 Тейк-профит {ticker}: {price:.2f} >= {entry*(1+cfg['take_profit_pct']):.2f}")
+            place_order(client, account_id, figi, "sell", pos["lots"])
+            messages.append(
+                f"💰 <b>Тейк-профит {ticker}</b>\n"
+                f"Цена: {price:.2f} ₽ (вход {entry:.2f} ₽)\n"
+                f"Продано лотов: {pos['lots']}"
+            )
+    return messages
 
 
-# ============================================================
-# БЛОК 7: ТЕЛЕГРАММ БОТ
-# ============================================================
+def build_portfolio_message(client, account_id, positions):
+    lines = ["<b>💰 СОСТОЯНИЕ ПОРТФЕЛЯ</b>", "─────────────────"]
+    total = get_portfolio_value(client, account_id)
+    lines.append(f"📊 Общая стоимость: {total:.2f} ₽")
+    lines.append("")
 
-import aiohttp
-import asyncio
-import os
-from aiohttp_socks import ProxyConnector
+    for ticker, figi in STATE["figi_map"].items():
+        pos = positions.get(figi)
+        if pos and pos["lots"] > 0:
+            price = STATE["last_known_price"].get(figi, 0)
+            entry = pos["avg_price"]
+            pnl = ((price - entry) / entry * 100) if entry > 0 else 0
+            lines.append(
+                f"📈 <b>{ticker}</b>: {pos['lots']} лот(ов)\n"
+                f"   вход {entry:.2f} ₽ | тек. {price:.2f} ₽ | {pnl:+.2f}%"
+            )
+        else:
+            lines.append(f"📭 <b>{ticker}</b>: позиции нет")
+    return "\n".join(lines)
 
-# ========== TELEGRAM УВЕДОМЛЕНИЯ ==========
-TELEGRAM_BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN')
-TELEGRAM_CHAT_ID = os.getenv('TELEGRAM_CHAT_ID')
-PROXY_URL = os.getenv('PROXY_URL')
+
+_telegram_loop = None
+
+def _get_loop():
+    global _telegram_loop
+    if _telegram_loop is None or _telegram_loop.is_closed():
+        _telegram_loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(_telegram_loop)
+    return _telegram_loop
+
 
 async def send_telegram_message(message):
-    """Отправляет сообщение в Telegram через прокси"""
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        print("⚠️ Telegram не настроен: нет токена или chat_id")
         return False
-    
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    payload = {
-        "chat_id": TELEGRAM_CHAT_ID,
-        "text": message,
-        "parse_mode": "HTML"
-    }
-    
-    print(f"📤 Отправка в Telegram: {message[:50]}...")
-    
+    payload = {"chat_id": TELEGRAM_CHAT_ID, "text": message, "parse_mode": "HTML"}
     try:
-        if PROXY_URL:
-            print(f"🔄 Используется прокси: {PROXY_URL.split('@')[-1] if '@' in PROXY_URL else PROXY_URL}")
-            connector = ProxyConnector.from_url(PROXY_URL)
-        else:
-            print("🔄 Прокси не используется")
-            connector = None
-        
+        connector = ProxyConnector.from_url(PROXY_URL) if PROXY_URL else None
         async with aiohttp.ClientSession(connector=connector) as session:
             async with session.post(url, json=payload, timeout=aiohttp.ClientTimeout(total=30)) as resp:
                 if resp.status == 200:
-                    print("✅ Сообщение отправлено в Telegram")
                     return True
-                else:
-                    error_text = await resp.text()
-                    print(f"❌ Ошибка Telegram API: {resp.status} - {error_text}")
-                    return False
-                    
-    except asyncio.TimeoutError:
-        print("❌ Таймаут подключения к Telegram")
-        return False
+                logger.error(f"Telegram API {resp.status}: {await resp.text()}")
+                return False
     except Exception as e:
-        print(f"❌ Ошибка отправки в Telegram: {e}")
+        logger.error(f"Ошибка Telegram: {e}")
         return False
+
 
 def send_sync_message(message):
-    """Синхронная обёртка для отправки сообщений"""
     try:
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        result = loop.run_until_complete(send_telegram_message(message))
-        loop.close()
-        return result
+        return _get_loop().run_until_complete(send_telegram_message(message))
     except Exception as e:
-        print(f"❌ Ошибка при отправке сообщения: {e}")
+        logger.error(f"Ошибка отправки: {e}")
         return False
 
+def get_lot_size(client, figi):
+    """
+    Возвращает размер лота (кол-во акций в 1 лоте) для инструмента.
+    Кэшируется в STATE, чтобы не дёргать API каждый цикл.
+    """
+    cache = STATE.setdefault("lot_size_cache", {})
+    if figi in cache:
+        return cache[figi]
+    try:
+        inst = client.instruments.get_instrument_by(
+            id_type=InstrumentIdType.INSTRUMENT_ID_TYPE_FIGI, id=figi
+        )
+        lot = inst.instrument.lot
+        cache[figi] = lot
+        logger.info(f"📦 {figi}: lot_size={lot}")
+        return lot
+    except UnauthenticatedError:
+        raise
+    except Exception as e:
+        logger.warning(f"Не удалось получить lot_size для {figi}: {e}")
+        return 1  # безопасный fallback
 
-# ============================================================
-# БЛОК 8: ЗАПУСК БОТА
-# ============================================================
 
-if __name__ == "__main__":
-    main()
+def calc_lots_by_rub(client, figi, price, target_rub):
+    """
+    Сколько лотов купить на target_rub рублей по цене price.
+    Возвращает int >= 0.
+    """
+    if price <= 0 or target_rub <= 0:
+        return 0
+    lot_size = get_lot_size(client, figi)
+    lot_cost = price * lot_size
+    if lot_cost <= 0:
+        return 0
+    return int(target_rub // lot_cost)
+
+
+def calc_entry_lots(client, figi, price, cfg, current_lots):
+    """
+    Определяет, сколько лотов докупить с учётом:
+      - cfg['max_lots'] — максимальный размер позиции в лотах
+      - cfg['entry_rub'] — целевая сумма входа в рублях (опционально)
+      - cfg['lot'] — минимальный шаг докупки (по умолчанию 1)
+    Возвращает количество лотов к покупке (0 — не покупать).
+    """
+    max_lots = cfg.get("max_lots", 1)
+    if current_lots >= max_lots:
+        return 0
+
+    entry_rub = cfg.get("entry_rub")
+    if entry_rub:
+        want = calc_lots_by_rub(client, figi, price, entry_rub)
+    else:
+        want = cfg.get("lot", 1)
+
+    # Не превышаем max_lots
+    remaining = max_lots - current_lots
+    qty = min(want, remaining)
+    return max(qty, 0)
+
+def main():
+    logger.info("🚀 Запуск торгового бота")
+
+    if not TOKEN:
+        logger.error("❌ INVEST_TOKEN не задан")
+        return
+
+    # Проверка Telegram
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        logger.warning("⚠️ Telegram не настроен — уведомления не будут отправляться")
+
+    try:
+        with Client(TOKEN, target=TARGET) as client:
+            # Резолв FIGI
+            STATE["figi_map"] = resolve_figis(client)
+            if not STATE["figi_map"]:
+                logger.error("❌ Ни один инструмент не найден, завершаем")
+                return
+
+            # Счёт
+            if ACCOUNT_ID:
+                account_id = ACCOUNT_ID
+            else:
+                accounts = client.users.get_accounts()
+                if not accounts.accounts:
+                    logger.error("❌ Нет доступных счетов")
+                    return
+                account_id = accounts.accounts[0].id
+            logger.info(f"✅ Счёт: {account_id} (sandbox={USE_SANDBOX})")
+
+            portfolio_value = get_portfolio_value(client, account_id)
+            logger.info(f"💰 Стоимость портфеля: {portfolio_value:.2f} ₽")
+
+            while True:
+                try:
+                    reset_daily_if_needed()
+
+                    # 1. Позиции (один запрос на цикл)
+                    positions = get_positions_map(client, account_id)
+
+                    # 2. Выходы — всегда, даже вне торговой сессии
+                    exit_msgs = check_exits(client, account_id, positions)
+                    for m in exit_msgs:
+                        send_sync_message(m)
+
+                    # 3. Дневной лимит убытка
+                    if portfolio_value > 0 and STATE["daily_pnl"] <= -MAX_DAILY_LOSS_PCT * portfolio_value:
+                        logger.warning("⛔ Дневной лимит убытка достигнут — торговля приостановлена")
+                        time.sleep(LOOP_SLEEP_SEC)
+                        continue
+
+                    # 4. Входы — только в торговую сессию
+                    if is_trading_time() and STATE["trades_today"] < MAX_TRADES_PER_DAY:
+                        for ticker, figi in STATE["figi_map"].items():
+                            cfg = INSTRUMENTS[ticker]
+                            closes = get_candles(client, figi, CandleInterval.CANDLE_INTERVAL_5_MIN, days=5)
+                            if len(closes) < cfg["rsi_period"] + 1:
+                                logger.info(f"⏳ {ticker}: недостаточно данных")
+                                continue
+
+                            rsi = calculate_rsi(closes, cfg["rsi_period"])
+                            price = closes[-1]
+                            STATE["last_known_price"][figi] = price
+                            pos = positions.get(figi, {"lots": 0, "avg_price": 0})
+
+                            # --- СИГНАЛ ПОКУПКИ ---
+                            if rsi < cfg["rsi_oversold"]:
+                                # Фильтр тренда: цена выше SMA200 (дневная)
+                                daily = get_candles(client, figi, CandleInterval.CANDLE_INTERVAL_DAY, days=250)
+                                sma200 = calculate_sma(daily, 200)
+                                if sma200 is None:
+                                    logger.info(f"⏳ {ticker}: нет SMA200, пропуск")
+                                    continue
+                                if price <= sma200:
+                                    logger.info(f"⚠️ {ticker}: сигнал отклонён, price {price:.2f} <= SMA200 {sma200:.2f}")
+                                    continue
+
+                                # Если позиция уже есть — докупаем только если buy_on_dip
+                                if pos["lots"] > 0 and not cfg.get("buy_on_dip", False):
+                                    logger.info(f"ℹ️ {ticker}: сигнал покупки, но позиция уже есть и докупка выключена")
+                                    continue
+
+                                qty = calc_entry_lots(client, figi, price, cfg, pos["lots"])
+                                if qty <= 0:
+                                    logger.info(f"ℹ️ {ticker}: лимит max_lots={cfg['max_lots']} достигнут (сейчас {pos['lots']})")
+                                    continue
+
+                                logger.info(
+                                    f"🔵 {ticker} BUY qty={qty} RSI={rsi:.1f} "
+                                    f"price={price:.2f} > SMA200={sma200:.2f} "
+                                    f"pos={pos['lots']}->{pos['lots']+qty}"
+                                )
+                                order = place_order(client, account_id, figi, "buy", qty)
+                                if order:
+                                    send_sync_message(
+                                        f"🔵 <b>Покупка {ticker}</b>\n"
+                                        f"Лотов: {qty} (позиция {pos['lots']}→{pos['lots']+qty}/{cfg['max_lots']})\n"
+                                        f"Цена: {price:.2f} ₽ | RSI: {rsi:.1f}\n"
+                                        f"SMA200: {sma200:.2f} ₽"
+                                    )
+
+                            # --- СИГНАЛ ПРОДАЖИ ---
+                            elif rsi > cfg["rsi_overbought"] and pos["lots"] > 0:
+                                logger.info(f"🔴 {ticker} SELL RSI={rsi:.1f} lots={pos['lots']}")
+                                order = place_order(client, account_id, figi, "sell", pos["lots"])
+                                if order:
+                                    send_sync_message(
+                                        f"🔴 <b>Продажа {ticker}</b>\n"
+                                        f"Лотов: {pos['lots']} | Цена: {price:.2f} ₽ | RSI: {rsi:.1f}"
+                                    )
+
+                            else:
+                                logger.info(f"ℹ️ {ticker} RSI={rsi:.1f} price={price:.2f} pos={pos['lots']}")
+
+    except UnauthenticatedError as e:
+        logger.error(f"❌ Токен недействителен при старте: {e}")
+        send_sync_message("❌ Токен недействителен, бот не запущен")
+
